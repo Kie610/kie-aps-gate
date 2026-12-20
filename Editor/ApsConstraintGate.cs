@@ -2,13 +2,17 @@
 // APS が m_Enabled を切り替える対象だけを選ぶ。実ボーン保持用の constraint を止めると
 // 固定解除後の姿勢を壊すため、対象選別は CollectGatedPaths と IsSafeToGate で行う。
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using nadena.dev.modular_avatar.core;
 using nadena.dev.ndmf;
+using nadena.dev.ndmf.animator;
 using UnityEditor;
 using UnityEditor.Animations;
 using UnityEngine;
+using VRC.Dynamics;
 using VRC.SDK3.Avatars.Components;
+using VRC.SDK3.Dynamics.Constraint.Components;
 
 [assembly: ExportsPlugin(typeof(Kie.ApsGate.ApsConstraintGatePlugin))]
 
@@ -58,16 +62,138 @@ namespace Kie.ApsGate
                 .AfterPlugin(ApsPlugin)
                 .BeforePlugin("nadena.dev.modular-avatar")
                 .Run("Gate APS tracking constraints", Apply);
+
+            // MA がワールド固定の階層を作った後に行う。AnimatorServicesContext が移動後のパスへ追従させる。
+            InPhase(BuildPhase.Transforming)
+                .AfterPlugin(ApsPlugin)
+                .AfterPlugin("nadena.dev.modular-avatar")
+                .BeforePlugin("com.anatawa12.avatar-optimizer")
+                .WithRequiredExtension(typeof(AnimatorServicesContext), seq =>
+                    seq.Run("Move APS body drivers out of the world-fixed root", UnpinBodyDrivers));
+        }
+
+        private static bool IsEnabled(GameObject root)
+        {
+            // コンポーネントが付いていればそれが優先。無ければプロジェクト全体の既定
+            // (既定はオフ)。つまり「入れただけでは何も起きない」。
+            var settings = root.GetComponentInChildren<ApsGateSettings>(true);
+            return settings != null ? settings.gateEnabled : Enabled;
+        }
+
+        /// APS 6.x は体と髪の骨を MA のワールド固定の階層に置く。その下の PhysBone は、本体の移動が
+        /// フレームごとに変わるたびに跳ぶ。体の Driver は未固定中も固定中も自身の constraint で
+        /// ワールド上の位置に合うので、鎖の根元だけをアバター直下へ移す。固定用の骨格は残す。
+        private static void UnpinBodyDrivers(BuildContext ctx)
+        {
+            var root = ctx.AvatarRootTransform;
+            if (!IsEnabled(root.gameObject)) return;
+
+            var bodyBones = CollectBodyBones(root.gameObject);
+            foreach (var fixRoot in root.GetComponentsInChildren<Transform>(true)
+                         .Where(t => t.name == "FixRoot" && t.parent != null && t.parent.name.StartsWith("APS_WorldFix"))
+                         .ToList())
+            {
+                bool moved = false;
+                foreach (var driver in fixRoot.Cast<Transform>().ToList())
+                {
+                    var constraint = driver.GetComponent<VRCParentConstraint>();
+                    if (!driver.name.EndsWith(".Driver") || constraint == null || !HoldsBodyBones(driver, bodyBones)) continue;
+                    // 3 つ目以降の source は APS MotionBlend のもの。再生中は親を基準に解くため、移すと再生位置が変わる。
+                    if (constraint.Sources.Count > 2)
+                    {
+                        Debug.LogWarning($"[APS Gate] '{driver.name}' は MotionBlend を使うため、ワールド固定の階層から移しません。" +
+                                         "移動中に髪などの揺れものがカクつくことがあります。");
+                        continue;
+                    }
+                    driver.SetParent(root, true);
+                    Debug.Log($"[APS Gate] 体の骨 '{driver.name}' をワールド固定の階層からアバター直下へ移しました" +
+                              " (移動中の揺れもののカクつき対策)");
+                    moved = true;
+                }
+                if (moved) GateHandleSkeleton(ctx, fixRoot.parent);
+            }
+        }
+
+        /// 体の Driver が抜けた後の APS_WorldFix に残るのは、固定中だけ使う骨格と操作ハンドル。
+        /// 未固定の間は階層ごと止める。未固定中も要るものが残っていれば止めない。
+        private static void GateHandleSkeleton(BuildContext ctx, Transform worldFix)
+        {
+            var root = ctx.AvatarRootTransform;
+            var settings = root.GetComponentInChildren<ApsGateSettings>(true);
+            bool allowPb = settings != null && settings.gatePhysBoneSubtrees;
+
+            string reason = null;
+            var bones = new HashSet<Transform>(worldFix.GetComponentsInChildren<Transform>(true));
+            // APS の操作ハンドル以外のメッシュが骨を使っていれば止めない。後から表示する服もあるので、非表示でも数える
+            var user = root.GetComponentsInChildren<SkinnedMeshRenderer>(true)
+                .FirstOrDefault(r => r.bones.Any(bones.Contains) && !IsApsPart(r.transform, root));
+            if (user != null) reason = $"メッシュ '{user.name}' が骨を使っています";
+            else if (worldFix.GetComponentsInChildren<ContactBase>(true).Length > 0) reason = "Contact を含みます";
+            else if (!IsSafeToGate(worldFix, allowPb))
+                reason = allowPb ? "描画や音声などを含みます"
+                    : "PhysBone を含みます (kieApsGate の「Gate Phys Bone Subtrees」で有効化できます)";
+
+            var asc = ctx.Extension<AnimatorServicesContext>();
+            var active = EditorCurveBinding.FloatCurve(
+                asc.ObjectPathRemapper.GetVirtualPathForObject(worldFix), typeof(GameObject), "m_IsActive");
+            if (reason == null && asc.AnimationIndex.GetClipsForBinding(active).Any())
+                reason = "ほかのアニメーションが有効・無効を切り替えています";
+            if (reason != null)
+            {
+                Debug.LogWarning($"[APS Gate] '{worldFix.name}' は止めません: {reason}");
+                return;
+            }
+
+            var fx = asc.ControllerContext.Controllers[VRCAvatarDescriptor.AnimLayerType.FX];
+            if (!fx.Parameters.TryGetValue(FixParam, out var fixParam) || fixParam.type != AnimatorControllerParameterType.Bool)
+            {
+                Debug.LogWarning($"[APS Gate] '{worldFix.name}' は止めません: FX に {FixParam} (Bool) がありません");
+                return;
+            }
+            // shortcut: AlterBody の分身も同じ階層を使い、止めると分身の骨格の位置がずれた。AlterBody で軽量化が要るようになったら原因を調べる
+            if (fx.Parameters.ContainsKey("APS_FixAlterBody"))
+            {
+                Debug.Log($"[APS Gate] '{worldFix.name}' は止めません: AlterBody (分身) が同じ階層を使います");
+                return;
+            }
+
+            VirtualClip Clip(string name, float value)
+            {
+                var clip = VirtualClip.Create(name);
+                clip.SetFloatCurve(active, AnimationCurve.Constant(0f, 0f, value));
+                return clip;
+            }
+            VirtualStateTransition To(VirtualState dest, AnimatorConditionMode mode)
+            {
+                var t = VirtualStateTransition.Create();
+                t.SetDestination(dest);
+                t.ExitTime = null;
+                t.Duration = 0f;
+                t.Conditions = ImmutableList.Create(new AnimatorCondition { mode = mode, parameter = FixParam });
+                return t;
+            }
+
+            var sm = fx.AddLayer(LayerPriority.Default, "APSGate_Handles").StateMachine;
+            var off = sm.AddState("Off", Clip("APSGate_Handles_Off", 0f));
+            var on = sm.AddState("On", Clip("APSGate_Handles_On", 1f));
+            off.WriteDefaultValues = on.WriteDefaultValues = false;
+            // 一度も有効になっていない constraint は、有効にした直後のフレームで正しい位置を返さず、
+            // 最初の固定で体が 1 フレーム跳ぶ。有効な状態で読み込ませ、最初の更新で Off へ移す。
+            sm.DefaultState = on;
+            off.Transitions = ImmutableList.Create(To(on, AnimatorConditionMode.If));
+            on.Transitions = ImmutableList.Create(To(off, AnimatorConditionMode.IfNot));
+
+            int constraints = CountLiveConstraints(worldFix);
+            ForceNoResetWhenDisabled(worldFix);
+            Debug.Log($"[APS Gate] 固定中だけ使う骨格 '{active.path}' を未固定の間は止めます (constraint {constraints} 個)");
         }
 
         private static void Apply(BuildContext ctx)
         {
             var root = ctx.AvatarRootObject;
 
-            // コンポーネントが付いていればそれが優先。無ければプロジェクト全体の既定
-            // (既定はオフ)。つまり「入れただけでは何も起きない」。
+            if (!IsEnabled(root)) return;
             var settings = root.GetComponentInChildren<ApsGateSettings>(true);
-            if (!(settings != null ? settings.gateEnabled : Enabled)) return;
 
             bool allowPb = settings != null && settings.gatePhysBoneSubtrees;
 
@@ -300,6 +426,13 @@ namespace Kie.ApsGate
             foreach (var bp in root.GetComponentsInChildren<ModularAvatarBoneProxy>(true))
                 if (bp != null && bp.target != null) set.Add(bp.target);
             return set;
+        }
+
+        private static bool IsApsPart(Transform t, Transform root)
+        {
+            for (; t != null && t != root; t = t.parent)
+                if (t.name.StartsWith("APS_")) return true;
+            return false;
         }
 
         private static bool HoldsBodyBones(Transform t, HashSet<Transform> bodyBones) =>
