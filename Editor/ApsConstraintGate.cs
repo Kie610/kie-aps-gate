@@ -1,30 +1,6 @@
-// AvatarPoseSystem の後段に挟まる NDMF プラグイン。役割は 2 つ。
-//
-// 1. ゲート (CPU 削減): APS が張るトラッキング用 constraint を、未固定中は
-//    GameObject ごと非アクティブにして CPU を浮かせる。
-// 2. PB 固定品質: APS は全 PhysBone を `APS_PB` 子オブジェクトへ複製して元を破棄し、
-//    固定時にその複製を m_IsActive=0 で切る。resetWhenDisabled が ON の複製は
-//    **切られた瞬間にレスト位置へ戻ってから固まる** (ミルフィ実測: 39 個中 19 個が ON、
-//    変位の約 7 割を喪失)。APS が固定で切り替える複製に限って resetWhenDisabled を
-//    倒し、「固定した瞬間の形」で固まる・解除時はその姿勢から物理が再開する、へ直す。
-//    APS 作者自身がこの強制を一度実装しており (現在はコメントアウトで利用者判断に
-//    委ねられている)、後段から書くのは設計意図の範囲内。
-//
-// APS 本体には一切手を入れない。NDMF の AfterPlugin で後段に挟まるだけなので
-// APS が更新されても追従する。壊れる条件: APS が複製名 `APS_PB` を変える /
-// 切り替えを m_IsActive 以外にする / FixBody のパラメータ名を変える —
-// いずれも検出できず素通しになるだけで、アバターは壊さない (警告を出す)。
-//
-// == 対象の選び方(ここを間違えるとアバターが壊れる) ==
-// APS は「未固定=1 / 固定=0」で constraint の m_Enabled をアニメーションする。
-// つまり「固定時に APS 自身が切る constraint」＝「クローン骨格を体へ追従させる
-// ためだけのもの」。これは静止時に止めても、固定直前の Prepare 2フレームで
-// 復帰すれば間に合う。
-//
-// 逆に APS が m_Enabled を触っていない constraint (`Head_Const` など) は
-// **実ボーンを保持している**。これを静止時に切ると解除後も実ボーンが
-// 古いクローンに引かれたままになり、メッシュが戻らず姿勢が引き伸ばされる。
-// 絶対に対象へ入れないこと。
+// APS が生成したアニメーションから追従用 constraint を選び、未固定中の GameObject を停止する。
+// APS が m_Enabled を切り替える対象だけを選ぶ。実ボーン保持用の constraint を止めると
+// 固定解除後の姿勢を壊すため、対象選別は CollectGatedPaths と IsSafeToGate で行う。
 using System.Collections.Generic;
 using System.Linq;
 using nadena.dev.modular_avatar.core;
@@ -38,6 +14,8 @@ using VRC.SDK3.Avatars.Components;
 
 namespace Kie.ApsGate
 {
+    /// <summary>APS の後、Modular Avatar の前に、追従停止用 FX レイヤーを追加する。
+    /// 有効なアバターでは APS の固定対象 PhysBone の resetWhenDisabled も解除し、固定時の姿勢を保つ。</summary>
     public class ApsConstraintGatePlugin : Plugin<ApsConstraintGatePlugin>
     {
         public override string QualifiedName => "com.kie.kie-aps-gate";
@@ -93,14 +71,8 @@ namespace Kie.ApsGate
 
             bool allowPb = settings != null && settings.gatePhysBoneSubtrees;
 
-            // == PB 固定品質 (常時・ゲートとは独立) ==
-            // APS が固定時に m_IsActive で切り替える PhysBone 複製 (APS_PB) の
-            // resetWhenDisabled を倒す。ON のままだと「固定した瞬間にレスト位置へ
-            // 戻ってから固まる」。倒すと固定した瞬間の形で固まり、解除時はその姿勢から
-            // 物理が再開する (レストへは戻さない)。
-            // 対象は APS の生成クリップから引いた複製に限る — アバターの他の PhysBone
-            // (他ギミックがリセット前提で切り替えるもの) には触らない。
-            // アバター全体へ広げたい場合だけ freezePbAtCurrentPose を使う。
+            // APS が固定時に切り替える PhysBone 複製だけ、無効化時の姿勢リセットを解除する。
+            // constraint の停止候補がなくても実行するが、プラグインの有効設定には従う。
             var pbPaths = CollectApsFixedPbPaths(root);
             if (pbPaths.Count == 0)
             {
@@ -134,12 +106,16 @@ namespace Kie.ApsGate
                       (clash > 0 ? $" (APS が m_IsActive を持つ {clash} 件を除外)" : ""));
             if (paths.Count == 0) return;
 
+            // メッシュの骨と、MA BoneProxy の移動先 (APS 6.x は実ボーンを Driver の下へ移す)。
+            // これを含む階層を止めると、未固定中に体がアニメーションへ追従しなくなる。
+            var bodyBones = CollectBodyBones(root);
+
             var gated = new List<string>();
             var gatedRoots = new List<Transform>();
             foreach (var path in paths)
             {
                 var t = root.transform.Find(path);
-                if (t == null || !IsSafeToGate(t, allowPb)) continue;
+                if (t == null || !IsSafeToGate(t, allowPb) || HoldsBodyBones(t, bodyBones)) continue;
                 gatedRoots.Add(t);
                 gated.Add(path);
             }
@@ -153,13 +129,15 @@ namespace Kie.ApsGate
                 Debug.LogWarning("[APS Gate] WorldFix/FixRoot が見つかりません。" +
                                  "クローン骨格側はゲートせず続行します。");
             }
+            else if (HoldsBodyBones(worldFix, bodyBones))
+            {
+                Debug.Log($"[APS Gate] '{PathOf(worldFix, root.transform)}' は体を動かす骨を含むためゲートしません" +
+                          " (APS 6.x の構成)");
+            }
             else if (!allowPb && CountPhysBones(worldFix) is var pb && pb > 0)
             {
-                // 非アクティブにした PhysBone は、戻した瞬間に現在の姿勢を捨てて
-                // レスト位置から初期化される。クローン骨格に PhysBone が入っていると
-                // 固定した瞬間に揺れものがレスト位置で固まる(実測: ツインテールを
-                // たわませた状態で固定 → レスト位置へスナップ)。
-                // ここは個別 constraint と違って一括で落としていたため素通しだった。
+                // PhysBone を含むサブツリーは、無効化時の姿勢リセットを解除してから停止する必要がある。
+                // その変更を許可していない場合は、クローン階層全体を停止対象から外す。
                 Debug.LogWarning(
                     $"[APS Gate] クローン骨格 '{PathOf(worldFix, root.transform)}' に PhysBone が "
                     + $"{pb} 個あるためゲートしません。"
@@ -173,10 +151,7 @@ namespace Kie.ApsGate
                 Debug.Log($"[APS Gate] クローン骨格 '{PathOf(worldFix, root.transform)}' もゲート");
             }
 
-            // 「固定体の揺れものが本体の移動・回転を慣性として拾う」問題への対策は
-            // 2026-08-23 の実機 A/B (round 1/2) の結果、両案とも不採用で撤去した。
-            // 機序と結論は CHANGELOG の「調査記録」を参照 (Immobile World は世界固定
-            // ボーンへの慣性注入を打ち消さない / 移動中凍結は動作するが UX 上不採用)。
+            // 本体移動に伴う PhysBone の慣性は変更しない。検討結果は CHANGELOG の「調査記録」を参照。
 
             // ゲート対象に PhysBone が入るなら、復帰時に姿勢を捨てないよう
             // resetWhenDisabled を倒しておく。SetActive の前に行うこと。
@@ -189,8 +164,7 @@ namespace Kie.ApsGate
 
             foreach (var t in gatedRoots) t.gameObject.SetActive(false);
 
-            // APS の揺れ物固定(APS_FixPB)を「その場の姿勢」で固めるための強制。
-            // ゲートとは独立した機能だが、同じ Fix フローの品質改善なのでここで行う。
+            // 明示設定がある場合だけ、姿勢リセットの解除をアバター全体へ広げる。
             if (settings != null && settings.freezePbAtCurrentPose)
             {
                 int n = ForceNoResetWhenDisabled(root.transform);
@@ -204,8 +178,7 @@ namespace Kie.ApsGate
             }
 
             BuildGateLayer(ctx, root, gated);
-            // パスを出すのは切り分けのため — 件数だけだと「何が止まったのか」を
-            // あとから確かめる手段が無い (2026-08-23 の調査で困った)
+            // 停止対象を利用者が確認できるよう、件数と各オブジェクトのパスを記録する。
             Debug.Log($"[APS Gate] {gated.Count} 個のトラッキング constraint を {FixParam} でゲートしました:\n  "
                       + string.Join("\n  ", gated));
         }
@@ -316,7 +289,23 @@ namespace Kie.ApsGate
                                 || c.GetType().Name == "VRCPhysBoneCollider"));
         }
 
-        /// 落として安全か。見た目や物理を持つものは触らない。
+        private static HashSet<Transform> CollectBodyBones(GameObject root)
+        {
+            var set = new HashSet<Transform>();
+            foreach (var smr in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                if (smr.rootBone != null) set.Add(smr.rootBone);
+                foreach (var b in smr.bones) if (b != null) set.Add(b);
+            }
+            foreach (var bp in root.GetComponentsInChildren<ModularAvatarBoneProxy>(true))
+                if (bp != null && bp.target != null) set.Add(bp.target);
+            return set;
+        }
+
+        private static bool HoldsBodyBones(Transform t, HashSet<Transform> bodyBones) =>
+            t.GetComponentsInChildren<Transform>(true).Any(bodyBones.Contains);
+
+        /// 描画・音声・Animator 等を含む階層を除外し、PhysBone は allowPb の指定に従う。
         private static bool IsSafeToGate(Transform t, bool allowPb)
         {
             foreach (var c in t.GetComponentsInChildren<Component>(true))
@@ -327,13 +316,8 @@ namespace Kie.ApsGate
                     n == "ParticleSystem" || n == "Light" || n == "Camera" ||
                     n == "Animator" || n == "AudioSource")
                     return false;
-                // PhysBone があるなら止めてはいけない。**enabled は見ない。**
-                // 0.2.0-alpha までは enabled なものだけ弾いていたが、APS のクローン骨格の
-                // PhysBone は編集時に無効で、固定時にアニメーションで有効化される。
-                // 非アクティブのまま戻すと現在の姿勢を捨ててレスト位置から初期化されるので、
-                // 固定した瞬間に揺れものが固まる。
-                // gatePhysBoneSubtrees のときは resetWhenDisabled を倒したうえで
-                // ゲートするので許可する。
+                // 編集時に無効でも APS が有効化するため、enabled に関係なく調べる。
+                // allowPb の場合は呼び出し側が resetWhenDisabled を解除してから停止する。
                 if (!allowPb && (n == "VRCPhysBone" || n == "VRCPhysBoneCollider"))
                     return false;
             }
