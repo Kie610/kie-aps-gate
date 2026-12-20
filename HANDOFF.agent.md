@@ -3,13 +3,14 @@
 updated: 2026-12-21
 repo: D:/GitHub_WorkSpace/VRC/kie-packages/com.kie.kie-aps-gate (origin = github.com/Kie610/kie-aps-gate)
 work_branch: main
-upstream: origin/main@8f1a645
+upstream: origin/main@cc0ed5d
 base: main@d969dcc
 goal: APS の追従 constraint を未固定中だけ止め、固定時は揺れものを「その場の形」で固める
 
 ## State
 
 complete:
+- C: 2026-12-21 1.1.0 を GitHub Release で公開し、VPM の配布リストに載ったことを確認した (利用者の承認済み)。
 - A: 2026-08-23 の旧 handoff には、1.0.0 リリース済み、開発終了、0.5.0-alpha 修正済みと記録されている。現在の外部公開状態は今回再確認していない。原文は Obsidian Vault の `記録/kieApsGate/引き継ぎ履歴/` に保存した。
 
 verified:
@@ -23,7 +24,6 @@ verified:
 - C: 2026-12-21 — evidence: status=PASS; kind=compile; command=ApsGateBuildTest.Run (avatar-dev batchmode NDMF ビルド); environment=avatar-dev, APS 6.2.0; scope=ビルド結果の形 (コンポーネント有り、全体で有効化、拡張機能付き); counts=passed=25, failed=0, skipped=0, not-run=0
 
 not-run:
-- U: U7 1.1.0 の Build Release は未実行で、利用者の承認待ち (commit・push は 2026-12-21 に承認済み)。
 - U: U1 過去の runtime 検証記録は、原文に自由文の折り返しや旧 counts 表記が含まれているため、status・kind・command・environment・scope・counts をすべて機械的に確定できない。原文は履歴に保存し、今回の再検証は未実施。
 - U: U8 VRChat 実機での見た目、VR トラッキング、MotionBlend 併用、フレーム時間は未確認。
 - U: U2 AlterBody があるとき軽量化を止めているのは、止めた版で分身の骨格の位置がずれた部品が増えたため。原因は未調査。分身の髪の差は「固定した瞬間の形を保つ」機能によると推測しているが未確認。
@@ -45,7 +45,6 @@ not-run:
 
 ## Next
 
-- GitHub Actions の Build Release を手動で実行し、1.1.0 を公開する — blocked-by: U7
 - 利用者のアバターへ導入し、VRChat で髪の動きとポーズの固定を確かめる — blocked-by: U8
 - APS 側の更新追従または不具合修正が必要になった場合は、`AGENTS.md` の契約と `docs/agent-appendix.md` の該当手順を読み、avatar-dev の複製アバターで検証する — blocked-by: none
 - 過去の runtime 証拠を現行 schema で再利用する必要が生じた場合は、原文と実行ログを照合して不足している fields を補う — blocked-by: U1
